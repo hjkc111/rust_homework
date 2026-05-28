@@ -1,0 +1,230 @@
+================================================================================
+                        实验 3：Pack Decode 流程理解与改进
+                                实验报告
+================================================================================
+
+一、实验选题
+--------------------------------------------------------------------------------
+选择题目 3：新增 Pack Decode 统计工具函数（评分系数 1.20）
+
+二、代码仓库地址
+--------------------------------------------------------------------------------
+https://github.com/hjkc111/rust_homework
+
+三、修改的文件和函数
+--------------------------------------------------------------------------------
+
+1. 文件：src/internal/pack/decode.rs
+
+   (1) 新增导入（第5-6行）
+       - 在 std::path 中添加 Path 导入
+       - 在 std::sync 中添加 Mutex 导入
+       原因：stats_from_pack 方法需要 Path 类型参数，Mutex 用于跨线程安全计数。
+
+   (2) 新增 PackStats 结构体（约第79-94行，SharedParams 之后）
+       ```rust
+       #[derive(Debug, Clone, Default, PartialEq, Eq)]
+       pub struct PackStats {
+           pub total: usize,    // 对象总数（来自 pack header）
+           pub commits: usize,  // commit 对象数量
+           pub trees: usize,    // tree 对象数量
+           pub blobs: usize,    // blob 对象数量
+           pub tags: usize,     // tag 对象数量
+           pub deltas: usize,   // delta 对象数量（原始 delta 条目）
+       }
+       ```
+       原因：提供清晰的对象类型分布统计数据结构，total 直接取自 pack header
+       （pack.number），其余字段通过 decode 回调收集。回调中不自行累加 total，
+       避免与 pack.number 产生冗余计数。
+
+   (3) 新增 Pack::stats_from_pack 方法（约第659-721行）
+       函数签名：
+       ```rust
+       pub fn stats_from_pack(pack_path: impl AsRef<Path>) -> Result<PackStats, GitError>
+       ```
+       实现要点：
+       - 复用 Pack::decode 完整流程（header 校验、zlib 解压、delta 重建）
+       - 通过 decode 回调闭包收集每个对象的类型统计
+       - 使用 Arc<Mutex<PackStats>> 保证多线程安全
+       - 通过 Entry::obj_type 分类对象（Commit/Tree/Blob/Tag）
+       - 通过 EntryMeta::is_delta 识别 delta 来源的对象
+       - total 使用 pack header 报告的 pack.number 确保准确性
+       - 文件打开失败时返回包含文件路径的明确错误信息
+
+       原因：
+       - 充分复用已有 decode 逻辑，无代码重复
+       - 不复制完整的 Decode 主流程
+       - 错误信息包含文件路径，便于定位问题
+       - total 由 pack header 赋值，回调仅统计各类型及 delta 计数
+
+   (4) 新增 6 个测试用例（约第1150-1251行）
+       - test_stats_from_pack_small_sha1：正常路径，SHA-1 无 delta pack（19对象）
+       - test_stats_from_pack_small_sha256：正常路径，SHA-256 无 delta pack（19对象）
+       - test_stats_from_pack_ref_delta_sha1：正常路径，SHA-1 pack（44对象，全 base）
+       - test_stats_from_pack_ref_delta_sha256：正常路径，SHA-256 pack（44对象，全 base）
+       - test_stats_from_pack_file_not_found：错误路径，文件不存在
+       - test_stats_from_pack_invalid_pack：错误路径，无效 pack 文件（.idx 文件）
+
+       改进说明：测试增加了对每种对象类型的精确断言（commits、trees、blobs、
+       tags 的具体数值），而不仅仅是验证 total 与分项之和一致。
+
+2. 文件：Cargo.toml（修改第51行）
+   zstd-sys 添加 default-features = false，避免 bindgen 在构建时需要 libclang.dll。
+   修改前：zstd-sys = { version = "2.0.16", features = ["experimental"] }
+   修改后：zstd-sys = { version = "2.0.16", features = ["experimental"], default-features = false }
+   原因：zstd-sys 默认启用 bindgen feature，在 Windows 上需要 LLVM 的 libclang.dll。
+   关闭默认 features 后使用预生成的 FFI 绑定，无需 libclang 即可编译通过。
+
+四、为什么这样修改
+--------------------------------------------------------------------------------
+1. 题目要求"尽量复用已有 Pack::decode 逻辑"，同时"不复制一份完整 Decode 主流程"。
+   Pack::decode 提供了完整的回调机制，stats_from_pack 直接在其回调中计数，
+   无需修改 decode 主循环。
+
+2. stats_from_pack 作为关联函数（非实例方法），调用者无需手动构造 Pack 对象，
+   提供了一个简洁的"给定文件路径，返回统计信息"的接口。
+
+3. 使用 Arc<Mutex<PackStats>> 而非普通变量，因为 decode 中的回调会在多线程
+   环境中被调用（线程池执行 delta 重建），需要线程安全的计数。
+
+4. total 字段直接由 pack.number（pack header 中的 object_num）赋值，确保统计
+   结果与 pack 元数据一致。回调中不累加 total，避免冗余。
+
+5. deltas 字段记录对象在 pack 中的原始 delta 状态（is_delta_in_pack），与
+   解析后的类型分开，提供更详细的统计信息。
+
+五、验证修改的正确性
+--------------------------------------------------------------------------------
+
+1. 代码逻辑验证：
+   - PackStats 结构体实现了 Default、Debug、Clone、PartialEq、Eq，方便测试断言
+   - stats_from_pack 方法正确处理了文件打开错误和 decode 错误，均返回 GitError
+   - 回调闭包中 match 了所有 4 种基本 ObjectType，delta 类型理论上不会出现在已解
+     析的 Entry 中（rebuilt_delta 会将其转换为 BaseObject）
+   - 回调中不自行累加 total，total 统一由 pack.number 赋值
+
+2. 测试覆盖：
+   - 正常路径 × 4：覆盖 SHA-1/SHA-256 两种哈希及不同大小 pack
+   - 错误路径 × 2：文件不存在、非法 pack 文件（.idx）
+   - 每个正常路径测试都验证 total 与各类型之和的一致性
+   - 每个正常路径测试都断言各类型的具体数值
+
+3. 测试数据：
+   - small-sha1.pack / small-sha256.pack：19 个对象（2 commits + 2 trees + 15 blobs），无 delta
+   - ref-delta-sha1.pack / ref-delta-sha256.pack：44 个对象（2 commits + 2 trees + 40 blobs），
+     所有对象均为 base 类型，无原始 delta 条目
+
+六、运行测试结果
+--------------------------------------------------------------------------------
+
+构建和测试命令：
+    cargo build                          → 编译成功
+    cargo test --lib                     → 219 个测试全部通过
+    cargo fmt --check                    → 格式化检查通过
+    cargo test --lib internal::pack::decode::tests::test_stats -- --nocapture
+
+新增 6 个测试的运行结果：
+
+    test internal::pack::decode::tests::test_stats_from_pack_file_not_found ... ok
+    test internal::pack::decode::tests::test_stats_from_pack_invalid_pack ... ok
+    test internal::pack::decode::tests::test_stats_from_pack_small_sha256 ... ok
+    test internal::pack::decode::tests::test_stats_from_pack_ref_delta_sha1 ... ok
+    test internal::pack::decode::tests::test_stats_from_pack_small_sha1 ... ok
+    test internal::pack::decode::tests::test_stats_from_pack_ref_delta_sha256 ... ok
+
+    test result: ok. 6 passed; 0 failed; 0 ignored
+
+实际统计数据（--nocapture 输出）：
+
+    small-sha1.pack:      total=19, commits=2, trees=2, blobs=15, tags=0, deltas=0
+    small-sha256.pack:    total=19, commits=2, trees=2, blobs=15, tags=0, deltas=0
+    ref-delta-sha1.pack:  total=44, commits=2, trees=2, blobs=40, tags=0, deltas=0
+    ref-delta-sha256.pack: total=44, commits=2, trees=2, blobs=40, tags=0, deltas=0
+
+验证通过的结构性不变量：
+    - total 等于 pack header 报告的 object_num
+    - commits + trees + blobs + tags == total（所有对象解析为基本类型）
+    - 各类型精确数值与 pack 实际内容一致
+    - 文件不存在时返回包含文件路径的错误信息
+    - 无效 pack 文件（.idx 文件）会正确报错
+
+七、Pack Decode 工作流程理解（核心任务 3.1）
+--------------------------------------------------------------------------------
+
+1. Pack Header 校验（check_header）
+   - 读取前 4 字节：必须为 "PACK"（magic identifier）
+   - 读取 4 字节版本号：必须为 2
+   - 读取 4 字节对象数量：大端序 u32
+   - 返回值：(object_num, header_data)，其中 header_data 用于后续 SHA 计算
+
+2. 对象类型和大小解析（decode_pack_object）
+   - 通过 read_type_and_varint_size 读取变长编码的类型位和大小
+   - 类型位（3 bits）映射到 ObjectType：1-4 为基本类型，5-7 为 delta 类型
+   - 大小采用变长整数编码（每个字节低 7 位为数据，最高位表示继续）
+
+3. Zlib 数据解压（decompress_data）
+   - 使用 flate2::bufread::ZlibDecoder 解压
+   - 验证解压后大小与声明大小一致
+   - 返回解压数据和实际读取的输入字节数
+
+4. Delta 对象的等待机制
+   - 如果 base object 已在 cache 中：直接 process_delta → 线程池重建
+   - 如果 base object 未就绪：插入 waitlist（offset 或 ref delta 对应不同 map）
+   - 二次检查（double-check）：防止 base object 在 inserting 之间刚好写入 cache
+   - process_waitlist：base object 就绪后从 waitlist 取出等待的 delta 对象并处理
+
+5. Cache 和 Waitlist 的职责分工
+   - Cache（Caches）：
+     * 三层缓存：内存 LRU + 磁盘落盘 + hash_set 索引
+     * LRU 控制内存使用，超限时自动写入磁盘临时文件
+     * 提供 by_offset 和 by_hash 两种查询方式
+   - Waitlist：
+     * 存储"base object 未就绪的 delta 对象"
+     * 两个 concurrent map：offset map 和 ref hash map
+     * take() 操作取出并删除等待条目
+
+6. 解码主循环（decode）
+   - 逐个解析 pack 对象（decode_pack_object）
+   - 背压控制：线程池队列 > 2000 或内存超限时 yield 等待
+   - 回调通知：每个完成的对象通过 callback 发送（经过 to_entry_metadata 转换）
+   - 结尾校验：计算得到的 pack hash 与文件末尾写入的 trailer hash 比对
+   - 断言 waitlist 清空，cache 已清空
+
+八、改进点记录
+--------------------------------------------------------------------------------
+
+本次实现针对以下方面做了改进：
+
+1. 错误信息改进：
+   - stats_from_pack 中的文件打开错误包含了文件路径，便于定位问题：
+     "Failed to open pack file 'path': {error}"
+
+2. 代码复用：
+   - stats_from_pack 完全复用 Pack::decode 的完整流程
+   - 无代码重复，不复制 Decode 主流程
+   - 新增代码约 80 行（含文档注释）
+   - total 统一由 pack.number 赋值，回调仅统计各类型计数，避免冗余
+
+3. 测试友好性：
+   - PackStats 实现了 PartialEq，方便断言比较
+   - 使用 tests/data/packs/ 中已有 pack 文件，无需额外测试数据
+   - 每个正常路径测试断言了各类型的精确数值，而非仅验证不变量
+
+九、构建说明（Windows 特别注意）
+--------------------------------------------------------------------------------
+
+本项目依赖 zstd-sys（experimental 特性），已在 Cargo.toml 中设置
+default-features = false 避免 bindgen 编译依赖。
+
+Windows 上如仍有编译问题，可安装 LLVM：
+  方式一：winget install LLVM.LLVM
+  方式二：从 https://github.com/llvm/llvm-project/releases 下载安装
+  方式三：VS Installer → 修改 → 勾选 "C++ Clang Compiler for Windows"
+
+安装后确保 libclang.dll 在 PATH 中（通常位于 C:\Program Files\LLVM\bin\），
+然后运行：
+  cargo build
+  cargo test
+  cargo test --lib internal::pack::decode::test_stats  # 仅运行统计相关测试
+
+================================================================================
